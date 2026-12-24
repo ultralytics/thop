@@ -135,14 +135,8 @@ def _count_matmul(args, kwargs, y):
 
 
 def _count_conv(args, kwargs, y):
-    """Count one kernel per output element of a convolution, as the nn.Conv rule does."""
+    """Count one kernel per output element of a convolution."""
     return y.numel() * (args[1] if len(args) > 1 else kwargs["weight"]).shape[1:].numel()
-
-
-def _count_conv_transpose(args, kwargs, y):
-    """Count one kernel per input element of a transposed convolution, as the nn.ConvTranspose rule does."""
-    x, weight = (*args, *(kwargs[n] for n in ("input", "weight")[len(args) :]))[:2]
-    return x.numel() * weight.shape[1:].numel()
 
 
 def _count_sdpa(args, kwargs, y):
@@ -195,9 +189,6 @@ functional_hooks = {
     nn.functional.conv1d: _count_conv,
     nn.functional.conv2d: _count_conv,
     nn.functional.conv3d: _count_conv,
-    nn.functional.conv_transpose1d: _count_conv_transpose,
-    nn.functional.conv_transpose2d: _count_conv_transpose,
-    nn.functional.conv_transpose3d: _count_conv_transpose,
     # the projections and attention run inside the call, which the counting mode does not re-enter
     nn.functional.multi_head_attention_forward: _count_multi_head_attention,
 }

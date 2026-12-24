@@ -61,21 +61,11 @@ class TestUtils:
         x, t = torch.randn(2, 16, 4, 5), torch.randn(2, 3, 16)
         assert profile(Similarity(), inputs=(x, t), verbose=False)[0] == 2 * 3 * 4 * 5 * 16
 
-        class Direct(nn.Module):
-            """Run a layer through its forward method, which skips the hooks of the layer."""
-
-            def __init__(self, m):
-                """Store the layer."""
-                super().__init__()
-                self.m = m
-
-            def forward(self, x):
-                """Return the output of the layer."""
-                return self.m.forward(x)
-
+        conv, net = nn.Conv2d(8, 12, 3, groups=4), nn.Module()
+        net.forward = lambda x: nn.functional.conv2d(x, conv.weight, groups=4)
         x = torch.randn(2, 8, 16, 16)
-        for m in nn.Conv2d(8, 12, 3, 2, 1, groups=4), nn.ConvTranspose2d(8, 12, 3, 2, groups=4):
-            assert profile(Direct(m), inputs=(x,), verbose=False)[0] == profile(m, inputs=(x,), verbose=False)[0] > 0
+        assert profile(net, inputs=(x,), verbose=False)[0] == profile(conv, inputs=(x,), verbose=False)[0] > 0
+
         if hasattr(nn.functional, "scaled_dot_product_attention"):  # torch>=2.0
 
             class SDPA(nn.Module):
