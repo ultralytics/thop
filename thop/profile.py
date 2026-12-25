@@ -134,19 +134,6 @@ if hasattr(nn, "RMSNorm"):  # torch>=2.4, and its elementwise_affine flag is one
 if hasattr(nn.modules.padding, "_CircularPadNd"):  # torch>=2.1, which is where the CircularPad classes start
     register_hooks[nn.modules.padding._CircularPadNd] = zero_ops
 
-# Built-in leaf types whose forward never invokes any op in functional_hooks, so they need no depth pre-hook.
-_NO_FUNC_TYPES = frozenset(register_hooks) - {nn.Linear, nn.MultiheadAttention} | {
-    nn.BatchNorm1d,
-    nn.BatchNorm2d,
-    nn.BatchNorm3d,
-    nn.SyncBatchNorm,
-    nn.InstanceNorm1d,
-    nn.InstanceNorm2d,
-    nn.InstanceNorm3d,
-}
-_BUILTIN_HOOKS = frozenset(register_hooks.values())
-_SIMPLE_HOOKS = {}
-
 
 def _count_matmul(args, kwargs, y):
     """Count one multiply-add per output element per element of the contracted axis of a (batched) matrix product."""
@@ -272,22 +259,16 @@ def _resolve_rule(m_type, custom_ops, verbose, report_missing):
 
 def _register_counter(m, fn, functional=None, return_result=False):
     """Apply a module rule before resuming the count of functional products outside it."""
-    cacheable = functional is None and not return_result and fn in _BUILTIN_HOOKS
-    counter = _SIMPLE_HOOKS.get(fn) if cacheable else None
-    if counter is None:
 
-        def counter(m, args, *output):
-            """Only profile_origin passes a hook's return value back to torch."""
-            if _HOOK_TAKES_KWARGS and output[0]:
-                args = _positional(m, args, output[0])
-            result = fn(m, args, output[-1])
-            if return_result:
-                return result
-            if functional is not None:
-                functional.depth -= 1
-
-        if cacheable:
-            _SIMPLE_HOOKS[fn] = counter
+    def counter(m, args, *output):
+        """Only profile_origin passes a hook's return value back to torch."""
+        if _HOOK_TAKES_KWARGS and output[0]:
+            args = _positional(m, args, output[0])
+        result = fn(m, args, output[-1])
+        if return_result:
+            return result
+        if functional is not None:
+            functional.depth -= 1
 
     if _HOOK_TAKES_KWARGS:
         return m.register_forward_hook(counter, with_kwargs=True)
@@ -313,18 +294,15 @@ def _positional(m, args, kwargs):
         bound.apply_defaults()
     except (TypeError, ValueError):
         return ()
-    items = iter(bound.arguments.items())
-    if func is not None:
-        next(items)  # drop bound self
     values = []
     params = bound.signature.parameters
-    for name, value in items:
+    for name, value in bound.arguments.items():
         kind = params[name].kind
         if kind == inspect.Parameter.VAR_POSITIONAL:
             values.extend(value)
         elif kind != inspect.Parameter.VAR_KEYWORD:
             values.append(value)
-    return tuple(values)
+    return tuple(values[1:] if func is not None else values)
 
 
 def _parents_first(roots):
@@ -345,10 +323,11 @@ def _parents_first(roots):
     return order
 
 
-def _displace_total_ops(m, check_descriptor=True):
+def _displace_total_ops(m):
     """Temporarily remove a caller-owned `total_ops` buffer or attribute; reject a name thop cannot borrow."""
     kind = None
-    if check_descriptor and hasattr(getattr(type(m), "total_ops", None), "__set__"):
+    desc = next((c.__dict__["total_ops"] for c in type(m).__mro__ if "total_ops" in c.__dict__), None)
+    if hasattr(desc, "__set__"):
         kind = "data descriptor"  # no per-instance value to displace, and the hook's writes never reach the total
     elif "total_ops" in m._parameters:
         kind = "parameter"  # displacing it would come back as a smaller parameter count
@@ -388,11 +367,15 @@ def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=
         verbose = True
 
     def add_hooks(m):
+        if m in handler_collection:
+            return
         m_type = type(m)
         if m_type not in resolved:
+            if any(m.children()) and not any(t in custom_ops or t in register_hooks for t in m_type.__mro__):
+                return
             resolved[m_type] = _resolve_rule(m_type, custom_ops, verbose, report_missing)
         fn = resolved[m_type]
-        if (any(m.children()) and fn is None) or m in handler_collection:
+        if fn is None and any(m.children()):
             return
 
         displaced = _displace_total_ops(m)
@@ -502,29 +485,16 @@ def profile(
 
         for m in modules:
             m_type = type(m)
-            entry = resolved.get(m_type)
-            if entry is None:
-                fn = _resolve_rule(m_type, custom_ops, verbose, report_missing)
-                is_desc = (
-                    fn is not None and fn is not zero_ops and hasattr(getattr(m_type, "total_ops", None), "__set__")
-                )
-                entry = resolved[m_type] = (fn, is_desc)
-            fn, is_desc = entry
-            if fn is None or fn is zero_ops or (fn is count_upsample and m.mode in ("nearest", "nearest-exact")):
+            if m_type not in resolved:
+                resolved[m_type] = _resolve_rule(m_type, custom_ops, verbose, report_missing)
+            fn = resolved[m_type]
+            if fn is None or fn is zero_ops:
                 continue
-            if is_desc:
-                raise TypeError(f"{m!s} owns total_ops as a data descriptor; thop needs that name to profile it.")
-            displaced = _displace_total_ops(m, check_descriptor=False)
+            displaced = _displace_total_ops(m)
             if displaced:
                 displaced_collection[m] = displaced
-            needs_depth = fc is not None and not (
-                m_type in _NO_FUNC_TYPES
-                and fn in _BUILTIN_HOOKS
-                and "forward" not in m.__dict__
-                and not hasattr(m, "parametrizations")
-            )
-            handler_collection[m] = _register_counter(m, fn, functional=fc if needs_depth else None)
-            if needs_depth:  # a module's rule accounts for its own products, as a custom attention rule does
+            handler_collection[m] = _register_counter(m, fn, functional=fc)
+            if fc is not None:  # a module's rule accounts for its own products, as a custom attention rule does
                 function_handles.append(m.register_forward_pre_hook(enter_rule))
 
         def run(input_values):
@@ -538,7 +508,9 @@ def profile(
             with torch.no_grad(), fc if fc is not None else contextlib.nullcontext():
                 model(*input_values)
             # Count the executed hook record and functional products; build the surviving tree only when requested.
-            total = sum(float(m.__dict__.get("total_ops", 0)) for m in handler_collection) + (fc.ops if fc else 0)
+            total = sum(
+                (float(m.__dict__.get("total_ops", 0)) for m in handler_collection), float(fc.ops) if fc else 0.0
+            )
             return total, dfs_count(model)[2] if ret_layer_info else {}
 
         if stride is None or ret_layer_info:

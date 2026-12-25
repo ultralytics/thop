@@ -81,20 +81,21 @@ def count_softmax(m, x, y):
 def count_avgpool(m, x, y):
     """Calculate and update the total operation count for an AvgPool layer."""
     kernel = m.kernel_size
-    if isinstance(kernel, int):  # AvgPool2d and AvgPool3d keep it as passed, AvgPool1d normalizes to a tuple
-        kernel = (kernel,) * (1 if isinstance(m, nn.AvgPool1d) else 3 if isinstance(m, nn.AvgPool3d) else 2)
+    if isinstance(kernel, int):  # only AvgPool2d and AvgPool3d keep it as passed, AvgPool1d normalizes to a tuple
+        kernel = (kernel,) * (3 if isinstance(m, nn.AvgPool3d) else 2)
     dims = len(kernel)
     stride = (m.stride,) * dims if isinstance(m.stride, int) else m.stride
     padding = (m.padding,) * dims if isinstance(m.padding, int) else m.padding
     windows = 1
     for size, output, k, s, p in zip(x[0].shape[-dims:], y.shape[-dims:], kernel, stride, padding):
         lower, upper = (-p, size + p) if m.count_include_pad else (0, size)
-        # Split into left-clipped [0, l), full-width [l, r), and right-clipped [r, output) windows.
-        l = min(output, max(0, (lower + p + s - 1) // s))
-        r = max(l, min(output, (upper + p - k) // s + 1))
-        w = (r - l) * k
-        for i in (*range(l), *range(r, output)):
-            w += max(min(i * s - p + k, upper) - max(i * s - p, lower), 0)
+        # Split into left-clipped [0, left), full-width [left, right), and right-clipped [right, output) windows.
+        left = min(output, max(0, (lower + p + s - 1) // s))
+        right = max(left, min(output, (upper + p - k) // s + 1))
+        w = (right - left) * k
+        for rng in (range(left), range(right, output)):
+            for i in rng:
+                w += max(min(i * s - p + k, upper) - max(i * s - p, lower), 0)
         windows *= w
     add_ops(m, prod(x[0].shape[:-dims]) * windows + y.numel())  # one add per input, one divide per output
 
